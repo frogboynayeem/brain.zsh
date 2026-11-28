@@ -1,0 +1,5 @@
+{
+  "name": "brain.zsh Workbench",
+  "description": "Interactive web workbench for brain.zsh and Shoelace v2: Zsh command dispatcher, error parser, debugging memory engine, project detection, AI context router, and Zellij layout manager.",
+  "requestFramePermissions": []
+}

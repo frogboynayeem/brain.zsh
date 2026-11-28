@@ -5,7 +5,9 @@
 # Source this file from .zshrc. Startup: ~30ms. Everything else is lazy.
 #
 #   source /path/to/brain.zsh
-#   export BRAIN_AI_MODEL=openrouter/hermes   # opencode requires provider/model format
+#   export BRAIN_HOOK_CMD="$HOME/.config/brain/hooks/context-notify.sh"
+#   export BRAIN_HOOK_FORMAT="json"   # json | bracketed
+#   export BRAIN_AUTO_THRESHOLD=3     # consecutive failures before Shoelace alert
 # ============================================================================
 
 # === BOOTSTRAP ===
@@ -26,16 +28,17 @@ typeset -gA _BRAIN_FAIL_EXIT
 typeset -ga _BRAIN_COMMAND_STACK
 _BRAIN_LAST_EXIT=0
 _BRAIN_LAST_PWD=""
-_BRAIN_AI_BIN=""
-_BRAIN_AI_MODEL=""
-_BRAIN_CACHE_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/brain/projects"
+_BRAIN_CACHE_FILE="${BRAIN_CACHE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/brain/projects}"
+_BRAIN_SHOELACE_DB="${BRAIN_SHOELACE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/brain/shoelace.db}"
+_BRAIN_AUTO_THRESHOLD="${BRAIN_AUTO_THRESHOLD:-3}"
+_BRAIN_DEFAULT_LAYOUT="${BRAIN_DEFAULT_LAYOUT:-dev}"
 _BRAIN_START_TIME=${EPOCHREALTIME:-} 2>/dev/null || _BRAIN_START_TIME=""
 _BRAIN_SHOELACE_ERR=""
 _BRAIN_SHOELACE_SESSION_ID=""
 
 # Module loaded flags
 typeset -gA _BRAIN_MODULES
-_BRAIN_MODULES=(detection 0 history 0 navigation 0 git 0 project 0 ai 0 shoelace 0 modes 0 interface 0 commands 0)
+_BRAIN_MODULES=(detection 0 history 0 navigation 0 git 0 project 0 hook 0 shoelace 0 modes 0 interface 0 commands 0)
 
 # ── Marker: nothing else runs at source time ───────────────────────────────
 
@@ -256,113 +259,90 @@ _brain_project_load() {
   }
 }
 
-# === AI ===
-_brain_ai_load() {
-  [[ ${_BRAIN_MODULES[ai]} -eq 1 ]] && return
-  _BRAIN_MODULES[ai]=1
+# === CUSTOM EXTERNAL HOOK ===
+_brain_hook_load() {
+  [[ ${_BRAIN_MODULES[hook]:-0} -eq 1 ]] && return
+  _BRAIN_MODULES[hook]=1
   _brain_detection_load
 
-  _brain_ai_detect() {
-    [[ -n "$_BRAIN_AI_BIN" ]] && return 0
-    for bin in opencode claude llm; do
-      if _brain_has "$bin"; then
-        _BRAIN_AI_BIN="$bin"
-        return 0
-      fi
-    done
-    return 1
+  _brain_hook_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
   }
 
-  _brain_ai_model_flag() {
-    local model="${1:-$BRAIN_AI_MODEL}"
-    [[ -z "$model" ]] && return
-    # Warn if model name lacks provider/ prefix (opencode requires provider/model format)
-    if [[ "$model" != */* ]]; then
-      echo "  ${_BRAIN_YELLOW}⚠ BRAIN_AI_MODEL='$model' may be invalid.${_BRAIN_RESET}" >&2
-      echo "  ${_BRAIN_DIM}  opencode requires provider/model format, e.g. openrouter/hermes${_BRAIN_RESET}" >&2
-    fi
-    case "$_BRAIN_AI_BIN" in
-      opencode) echo "--model $model" ;;
-      claude)   echo "--model $model" ;;
-      llm)      echo "-m $model" ;;
-    esac
-  }
-
-  _brain_ai_build_context() {
-    local prompt="" dir="$PWD"
+  _brain_hook_build_context() {
+    local note="$1" dir="$PWD"
+    local fmt="${BRAIN_HOOK_FORMAT:-json}"
     _brain_project_load
     _brain_git_load
+    _brain_history_load
 
     _brain_project_detect "$dir"
-    local ptype="${_BRAIN_PROJECT_TYPE[$dir]}"
-    [[ -n "$ptype" ]] && prompt+="[project: $ptype] "
-
+    local ptype="${_BRAIN_PROJECT_TYPE[$dir]:-global}"
+    local branch="none" dirty="0" commits=""
     if git rev-parse --git-dir >/dev/null 2>&1; then
-      local branch=$(_brain_git_branch)
-      local dirty=$(_brain_git_dirty)
-      prompt+="[branch: $branch${dirty:+ | dirty: $dirty files}] "
-      # Last 3 commits
-      prompt+="[commits: $(git log --oneline -3 2>/dev/null | tr '\n' '; ')] "
+      branch=$(_brain_git_branch)
+      dirty=$(_brain_git_dirty)
+      commits=$(git log --oneline -3 2>/dev/null | tr '\n' '; ')
     fi
 
-    # Last command
-    _brain_history_load
-    local last_cmd=$(_brain_history_last)
-    prompt+="[last command: $last_cmd | exit: $_BRAIN_LAST_EXIT] "
-
-    # File tree (shallow)
+    local last_cmd
+    last_cmd=$(_brain_history_last)
+    local files=""
     if _brain_has fd; then
-      prompt+="[files: $(fd --max-depth 2 --type f 2>/dev/null | head -30 | tr '\n' ' ')] "
+      files=$(fd --max-depth 2 --type f 2>/dev/null | head -20 | tr '\n' ' ')
     else
-      prompt+="[files: $(find . -maxdepth 2 -type f 2>/dev/null | head -20 | tr '\n' ' ')] "
+      files=$(find . -maxdepth 2 -type f 2>/dev/null | head -20 | tr '\n' ' ')
     fi
 
-    echo "$prompt"
+    if [[ "$fmt" == "bracketed" ]]; then
+      local payload="[project: $ptype] [cwd: $dir]"
+      [[ "$branch" != "none" ]] && payload+=" [branch: $branch${dirty:+ | dirty: $dirty files}]"
+      [[ -n "$commits" ]] && payload+=" [commits: $commits]"
+      payload+=" [last command: $last_cmd | exit: $_BRAIN_LAST_EXIT] [files: $files]"
+      [[ -n "${_BRAIN_LAST_STDERR:-}" ]] && payload+=$'\n\n-- Stderr --\n'"${_BRAIN_LAST_STDERR}"
+      [[ -n "$note" ]] && payload+=$'\n\n-- Note --\n'"${note}"
+      printf '%s\n' "$payload"
+      return
+    fi
+
+    printf '{\n'
+    printf '  "project": "%s",\n' "$(_brain_hook_json_escape "$ptype")"
+    printf '  "cwd": "%s",\n' "$(_brain_hook_json_escape "$dir")"
+    printf '  "branch": "%s",\n' "$(_brain_hook_json_escape "$branch")"
+    printf '  "dirtyFiles": %d,\n' "${dirty:-0}"
+    printf '  "recentCommits": "%s",\n' "$(_brain_hook_json_escape "$commits")"
+    printf '  "lastCommand": "%s",\n' "$(_brain_hook_json_escape "$last_cmd")"
+    printf '  "lastExit": %d,\n' "${_BRAIN_LAST_EXIT:-0}"
+    printf '  "files": "%s",\n' "$(_brain_hook_json_escape "$files")"
+    printf '  "stderr": "%s",\n' "$(_brain_hook_json_escape "${_BRAIN_LAST_STDERR:-}")"
+    printf '  "note": "%s"\n' "$(_brain_hook_json_escape "$note")"
+    printf '}\n'
   }
 
-  _brain_ai_query() {
-    _brain_ai_detect || {
-      echo "  ✗ No AI CLI detected."
-      echo "    Install one: opencode / claude / llm"
+  _brain_hook_dispatch() {
+    local hook_cmd="${BRAIN_HOOK_CMD:-}"
+    if [[ -z "$hook_cmd" ]]; then
+      echo "  ✗ Custom hook disabled (BRAIN_HOOK_CMD is unset)."
+      echo "    Example: export BRAIN_HOOK_CMD=\"\$HOME/.config/brain/hooks/context-notify.sh\""
       return 1
-    }
-
-    local model="" file="" query=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --model) shift; model="$1" ;;
-        --file)  shift; file="$1" ;;
-        *)       query+="$1 " ;;
-      esac
-      shift
-    done
-
-    local context=$(_brain_ai_build_context)
-    local model_flag=$(_brain_ai_model_flag "$model")
-    local full_prompt="$context"
-
-    if [[ -n "$file" && -f "$file" ]]; then
-      full_prompt+="\n\n-- File: $file --\n$(head -200 "$file")\n-- end --\n"
     fi
 
-    [[ -n "$query" ]] && full_prompt+="\n\n$query"
+    local note="$*"
+    local payload
+    payload=$(_brain_hook_build_context "$note")
+    local timeout_sec="${BRAIN_HOOK_TIMEOUT:-10}"
 
-    # Invoke detected AI
-    case "$_BRAIN_AI_BIN" in
-      opencode)
-        local args=()
-        [[ -n "$file" && -f "$file" ]] && args+=(--file "$file")
-        [[ -n "$model_flag" ]] && args+=(${=model_flag})
-        # Restore stderr in case brain fix captured it (opencode outputs to stderr)
-        opencode run "${args[@]}" "$full_prompt" 2>&${_BRAIN_STDERR_SAVE:-1}
-        ;;
-      claude)
-        echo "$full_prompt" | claude $model_flag --print -
-        ;;
-      llm)
-        echo "$full_prompt" | llm $model_flag -
-        ;;
-    esac
+    if _brain_has timeout; then
+      printf '%s' "$payload" | timeout "$timeout_sec" zsh -c "$hook_cmd"
+    else
+      printf '%s' "$payload" | zsh -c "$hook_cmd"
+    fi
   }
 }
 
@@ -460,7 +440,7 @@ _brain_error_load() {
     echo ""
     echo "  [o] open file in editor"
     echo "  [c] copy error to clipboard"
-    echo "  [a] ask AI"
+    echo "  [k] dispatch to custom hook (BRAIN_HOOK_CMD)"
     echo "  [s] save fix to Shoelace"
     echo -n "  ❯ "
     local action; read -r action
@@ -478,22 +458,9 @@ _brain_error_load() {
           echo "$stderr" | head -20
         fi
         ;;
-      a|A)
-        _brain_ai_load
-        _brain_shoelace_load
-        _brain_shoelace_session_begin
-        local response_file
-        response_file=$(mktemp "${TMPDIR:-/tmp}/brain-shoelace-XXXX")
-        _brain_ai_query "Explain this error and suggest a fix: $stderr" | tee "$response_file"
-        echo ""
-        echo -n "  Save this fix to Shoelace? [y/N] "
-        local sf; read -r sf
-        [[ "$sf" == "y" || "$sf" == "Y" ]] && {
-          local fix_text
-          fix_text=$(cat "$response_file" 2>/dev/null | head -c 2000)
-          _brain_shoelace_learn "$stderr" "$fix_text" "$exit_code"
-        }
-        rm -f "$response_file"
+      k|K)
+        _brain_hook_load
+        _brain_hook_dispatch "Triage failed command (exit $exit_code)"
         ;;
       s|S)
         _brain_shoelace_load
@@ -999,8 +966,7 @@ _brain_shoelace_classify_risk() {
   if [[ "$lower" =~ '\brm +-rf\b' || "$lower" =~ '\brm +-rf' ]] && ! [[ "$lower" =~ 'node_modules' || "$lower" =~ '.cache' ]]; then
     echo "high"; return
   fi
-  if [[ "$lower" =~ '\bmkfs\b' || "$lower" =~ '\bdd\b' || "$lower" =~ '\bformat\b' || \
-        "$lower" =~ '\bwipefs\b' || "$lower" =~ '\bshred\b' || "$lower" =~ '\bfdisk\b' || \
+  if [[ "$lower" =~ '(^|[;&|][[:space:]]*)(mkfs|dd|format|wipefs|shred|fdisk)\b' || \
         "$lower" =~ '\bparted\b mklabel' || "$lower" =~ '\bgit +reset +--hard\b' ]]; then
     echo "high"; return
   fi
@@ -1589,6 +1555,81 @@ _brain_shoelace_clear() {
   " && echo "  ✓ All Shoelace data cleared" || echo "  ✗ Failed"
 }
 
+# ── Portable Playbook Export / Import ────────────────────────────────────
+_brain_shoelace_export() {
+  _brain_shoelace_load
+  [[ $_BRAIN_SHOELACE_AVAIL -eq 0 ]] && { echo "  ✗ ${_BRAIN_SHOELACE_ERR:-Shoelace unavailable}"; return 1; }
+  local fmt="${1:-json}"
+  local rows
+  rows=$(_brain_shoelace_db "
+    SELECT e.command_type, e.command, e.exit_code, e.error_normalized, e.signature,
+           f.fix_text, f.risk_level, f.success_count, f.failure_count
+    FROM errors e
+    JOIN fixes f ON f.error_id = e.id
+    ORDER BY f.success_count DESC;
+  " 2>/dev/null)
+
+  if [[ "$fmt" == "yaml" ]]; then
+    echo "version: \"1.0\""
+    echo "name: \"shoelace-export\""
+    echo "exportedAt: \"$(date -u '+%Y-%m-%dT%H:%M:%SZ')\""
+    if [[ -z "$rows" ]]; then
+      echo "entries: []"
+      return
+    fi
+    echo "entries:"
+    echo "$rows" | while IFS='|' read -r ctype cmd ecode enorm sig ftext risk sc fc; do
+      [[ -z "$sig" ]] && continue
+      echo "  - commandType: \"${ctype//\"/\\\"}\""
+      echo "    command: \"${cmd//\"/\\\"}\""
+      echo "    exitCode: ${ecode:-1}"
+      echo "    errorNormalized: \"${enorm//\"/\\\"}\""
+      echo "    signature: \"$sig\""
+      echo "    fixText: \"${ftext//\"/\\\"}\""
+      echo "    riskLevel: \"${risk:-safe}\""
+      echo "    successCount: ${sc:-1}"
+      echo "    failureCount: ${fc:-0}"
+    done
+  else
+    echo "{"
+    echo "  \"version\": \"1.0\","
+    echo "  \"name\": \"shoelace-export\","
+    echo "  \"exportedAt\": \"$(date -u '+%Y-%m-%dT%H:%M:%SZ')\","
+    echo "  \"entries\": ["
+    local first=1
+    echo "$rows" | while IFS='|' read -r ctype cmd ecode enorm sig ftext risk sc fc; do
+      [[ -z "$sig" ]] && continue
+      [[ $first -eq 0 ]] && echo ","
+      first=0
+      printf '    {"commandType":"%s","command":"%s","exitCode":%d,"errorNormalized":"%s","signature":"%s","fixText":"%s","riskLevel":"%s","successCount":%d,"failureCount":%d}' \
+        "${ctype//\"/\\\"}" "${cmd//\"/\\\"}" "${ecode:-1}" "${enorm//\"/\\\"}" "$sig" "${ftext//\"/\\\"}" "${risk:-safe}" "${sc:-1}" "${fc:-0}"
+    done
+    echo ""
+    echo "  ]"
+    echo "}"
+  fi
+}
+
+_brain_shoelace_import() {
+  _brain_shoelace_load
+  [[ $_BRAIN_SHOELACE_AVAIL -eq 0 ]] && { echo "  ✗ ${_BRAIN_SHOELACE_ERR:-Shoelace unavailable}"; return 1; }
+  local file="$1"
+  if [[ -z "$file" || ! -f "$file" ]]; then
+    echo "  Usage: brain shoelace import <playbook.json>"
+    return 1
+  fi
+  if ! _brain_has jq; then
+    echo "  ✗ jq is required for CLI JSON playbook import."
+    return 1
+  fi
+  local imported=0
+  while IFS=$'\t' read -r enorm ftext ecode; do
+    [[ -z "$enorm" || -z "$ftext" ]] && continue
+    _brain_shoelace_learn "$enorm" "$ftext" "${ecode:-1}" >/dev/null 2>&1 && imported=$(( imported + 1 ))
+  done < <(jq -r '.entries[] | [(.errorSample // .errorNormalized // ""), (.fixText // ""), (.exitCode // 1)] | @tsv' "$file" 2>/dev/null)
+  echo "  ✓ Imported $imported playbook entries from $file"
+}
+
 # ── Dispatcher ────────────────────────────────────────────────────────────
 _brain_shoelace_cmd() {
   _brain_shoelace_load
@@ -1597,6 +1638,8 @@ _brain_shoelace_cmd() {
   case "$action" in
     stats|status)  _brain_shoelace_stats ;;
     list|ls)       _brain_shoelace_list ;;
+    export)        _brain_shoelace_export "${1:-json}" ;;
+    import)        _brain_shoelace_import "$1" ;;
     forget|rm)     _brain_shoelace_forget "$1" ;;
     clear)         _brain_shoelace_clear ;;
     apply)         _brain_shoelace_apply_fix "${_BRAIN_LAST_STDERR:-}" ;;
@@ -1608,7 +1651,7 @@ _brain_shoelace_cmd() {
       ;;
     *)
       echo "  brain shoelace: unknown action"
-      echo "  Usage: brain shoelace [stats|list|forget <id>|clear|apply|why|learn <fix>]"
+      echo "  Usage: brain shoelace [stats|list|export [json|yaml]|import <file>|forget <id>|clear|apply|why|learn <fix>]"
       ;;
   esac
 }
@@ -1704,7 +1747,7 @@ brain() {
     auto|"")
       _brain_project_load
       _brain_git_load
-      _brain_ai_load
+      _brain_hook_load
       local dir="$PWD"
       _brain_project_detect "$dir"
       local ptype="${_BRAIN_PROJECT_TYPE[$dir]}"
@@ -1714,9 +1757,13 @@ brain() {
         _brain_mode_global
       fi
       ;;
+    hook)
+      _brain_hook_load
+      _brain_hook_dispatch "$@"
+      ;;
     ai)
-      _brain_ai_load
-      _brain_ai_query "$@"
+      echo "  ⚠ Built-in AI routing has been replaced by custom external hooks."
+      echo "    Configure BRAIN_HOOK_CMD and run: brain hook [note]"
       ;;
     fix)
       _brain_error_load
@@ -1825,7 +1872,7 @@ _brain_doctor() {
     echo ""
 
     echo "  ── Tools ──"
-    local tools=(opencode claude llm atuin zoxide fzf lazygit yazi nvim btop zellij fd rg bat eza)
+    local tools=(sqlite3 jq curl atuin zoxide fzf lazygit yazi nvim btop zellij fd rg bat eza)
     local _st
     for tool in "${tools[@]}"; do
       if _brain_has "$tool"; then
@@ -1840,18 +1887,18 @@ _brain_doctor() {
       done
     }
     echo ""
-    echo "  ── AI ──"
-    _brain_ai_load
-    if _brain_ai_detect; then
-      printf "  %-16s %s\n" "Detected" "$_BRAIN_AI_BIN"
-      [[ -n "$BRAIN_AI_MODEL" ]] && printf "  %-16s %s\n" "Default model" "$BRAIN_AI_MODEL"
+    echo "  ── Custom Hook ──"
+    if [[ -n "${BRAIN_HOOK_CMD:-}" ]]; then
+      printf "  %-16s %s\n" "Command" "$BRAIN_HOOK_CMD"
+      printf "  %-16s %s (timeout %ss)\n" "Format" "${BRAIN_HOOK_FORMAT:-json}" "${BRAIN_HOOK_TIMEOUT:-10}"
     else
-      echo "  No AI CLI found. Install: opencode / claude / llm"
+      echo "  Disabled (pure offline Shoelace mode · set BRAIN_HOOK_CMD to enable)"
     fi
     echo ""
     echo "  ── Environment ──"
     printf "  %-16s %s\n" "TERM" "$TERM"
     printf "  %-16s %s\n" "EDITOR" "${EDITOR:-vi}"
+    printf "  %-16s %s failures\n" "Auto threshold" "${BRAIN_AUTO_THRESHOLD:-$_BRAIN_AUTO_THRESHOLD}"
     echo ""
     echo "  ── Cache ──"
     echo "  Projects cached: ${#_BRAIN_PROJECT_TYPE}"
@@ -1876,27 +1923,27 @@ _brain_doctor() {
 
   # ── Help ─────────────────────────────────────────────────────────────────
   _brain_help() {
-    echo "🧠 BRAIN — Unified CLI Layer"
+    echo "🧠 BRAIN — Deterministic Debugging Memory & Project OS"
     echo ""
-    printf "  %-10s  %s\n" "brain" "Auto-detect mode, show dashboard"
-    printf "  %-10s  %s\n" "brain ai" "AI assistant with context"
-    printf "  %-10s  %s\n" "brain fix" "Parse last error, offer actions"
-    printf "  %-10s  %s\n" "brain git" "Git dashboard"
-    printf "  %-10s  %s\n" "brain project" "Project overview"
-    printf "  %-10s  %s\n" "brain files" "File browser"
-    printf "  %-10s  %s\n" "brain history" "History search"
-    printf "  %-10s  %s\n" "brain session" "Session manager (list/new/attach/kill)"
-    printf "  %-10s  %s\n" "brain shoelace" "Memory engine (stats/list/learn/why)"
-    printf "  %-10s  %s\n" "brain why" "Explain Shoelace suggestion reasoning"
-    printf "  %-10s  %s\n" "brain jump" "Directory jump"
-    printf "  %-10s  %s\n" "brain doctor" "Check all tools"
-    printf "  %-10s  %s\n" "brain cache" "Clear project cache"
-    printf "  %-10s  %s\n" "brain plugin" "Manage plugins (list/load)"
-    printf "  %-10s  %s\n" "brain run" "Run project command"
-    printf "  %-10s  %s\n" "brain test" "Test project"
-    printf "  %-10s  %s\n" "brain build"  "Build project"
+    printf "  %-14s  %s\n" "brain" "Auto-detect mode, show dashboard"
+    printf "  %-14s  %s\n" "brain fix" "Parse last error + Shoelace recall"
+    printf "  %-14s  %s\n" "brain why" "Explain Shoelace confidence breakdown"
+    printf "  %-14s  %s\n" "brain shoelace" "Memory engine (stats/list/export/import/learn/why)"
+    printf "  %-14s  %s\n" "brain hook" "Pipe structured context to BRAIN_HOOK_CMD"
+    printf "  %-14s  %s\n" "brain git" "Git dashboard"
+    printf "  %-14s  %s\n" "brain project" "Project overview"
+    printf "  %-14s  %s\n" "brain files" "File browser"
+    printf "  %-14s  %s\n" "brain history" "History search"
+    printf "  %-14s  %s\n" "brain session" "Session manager (list/new/attach/kill)"
+    printf "  %-14s  %s\n" "brain jump" "Directory jump"
+    printf "  %-14s  %s\n" "brain doctor" "Check tools, custom hook, cache, and Shoelace"
+    printf "  %-14s  %s\n" "brain cache" "Clear project cache"
+    printf "  %-14s  %s\n" "brain plugin" "Manage plugins (list/load)"
+    printf "  %-14s  %s\n" "brain run" "Run project command"
+    printf "  %-14s  %s\n" "brain test" "Test project"
+    printf "  %-14s  %s\n" "brain build"  "Build project"
     echo ""
-    echo "  Export BRAIN_AI_MODEL=hermes for custom AI model"
+    echo "  Configure BRAIN_HOOK_CMD, BRAIN_HOOK_FORMAT=json|bracketed, BRAIN_AUTO_THRESHOLD=3"
 }
 
 # === MODES ===
@@ -1909,7 +1956,7 @@ _brain_mode_global() {
     printf " %s  %s\n" "3" "brain jump      — jump to directory"
     printf " %s  %s\n" "4" "brain session   — manage sessions (new/attach/kill)"
     printf " %s  %s\n" "5" "brain doctor    — system check"
-    printf " %s  %s\n" "6" "brain ai        — ask AI"
+    printf " %s  %s\n" "6" "brain hook      — run custom context hook"
     printf " %s  %s\n" "h" "help"
     _brain_interface_hr
   }
@@ -1928,15 +1975,15 @@ _brain_mode_global() {
     local runcmd="${_BRAIN_PROJECT_RUN[$dir]}"
     local testcmd="${_BRAIN_PROJECT_TEST[$dir]}"
     local buildcmd="${_BRAIN_PROJECT_BUILD[$dir]}"
-    local ai_bin=$(_brain_ai_detect 2>/dev/null && echo "$_BRAIN_AI_BIN" || echo "none")
+    local hook_status="${BRAIN_HOOK_CMD:-disabled}"
 
     [[ -n "$runcmd" ]] && echo "  ${_BRAIN_GREEN}r${_BRAIN_RESET} run      ${_BRAIN_DIM}$runcmd${_BRAIN_RESET}"
     [[ -n "$testcmd" ]] && echo "  ${_BRAIN_GREEN}t${_BRAIN_RESET} test     ${_BRAIN_DIM}$testcmd${_BRAIN_RESET}"
     [[ -n "$buildcmd" ]] && echo "  ${_BRAIN_GREEN}b${_BRAIN_RESET} build    ${_BRAIN_DIM}$buildcmd${_BRAIN_RESET}"
     echo "  ${_BRAIN_GREEN}g${_BRAIN_RESET} git      ${_BRAIN_DIM}lazygit / git${_BRAIN_RESET}"
     echo "  ${_BRAIN_GREEN}f${_BRAIN_RESET} files    ${_BRAIN_DIM}yazi / fzf${_BRAIN_RESET}"
-    echo "  ${_BRAIN_GREEN}a${_BRAIN_RESET} ai       ${_BRAIN_DIM}$ai_bin${_BRAIN_RESET}"
-    echo "  ${_BRAIN_GREEN}x${_BRAIN_RESET} fix      ${_BRAIN_DIM}parse last error${_BRAIN_RESET}"
+    echo "  ${_BRAIN_GREEN}k${_BRAIN_RESET} hook     ${_BRAIN_DIM}$hook_status${_BRAIN_RESET}"
+    echo "  ${_BRAIN_GREEN}x${_BRAIN_RESET} fix      ${_BRAIN_DIM}parse last error + Shoelace recall${_BRAIN_RESET}"
     echo "  ${_BRAIN_GREEN}?${_BRAIN_RESET} help     ${_BRAIN_DIM}show all commands${_BRAIN_RESET}"
     _brain_interface_hr
   }
@@ -2135,7 +2182,7 @@ _brain_mode_global() {
   _brain_mode_auto() {
     _brain_project_load
     _brain_git_load
-    _brain_ai_load
+    _brain_hook_load
 
     local dir="$PWD"
     _brain_project_detect "$dir"
@@ -2168,11 +2215,12 @@ _brain_precmd() {
   fi
 
   # Track failures for autonomous mode
+  local auto_threshold="${BRAIN_AUTO_THRESHOLD:-${_BRAIN_AUTO_THRESHOLD:-3}}"
   if [[ $_BRAIN_LAST_EXIT -ne 0 ]]; then
     _BRAIN_FAIL_COUNT[$PWD]=$(( _BRAIN_FAIL_COUNT[$PWD] + 1 ))
     _BRAIN_FAIL_EXIT[$PWD]=$_BRAIN_LAST_EXIT
     # Proactive Shoelace suggestion on repeated failure
-    if [[ ${_BRAIN_FAIL_COUNT[$PWD]} -eq 3 && -n "${_BRAIN_LAST_STDERR:-}" ]]; then
+    if [[ ${_BRAIN_FAIL_COUNT[$PWD]} -eq $auto_threshold && -n "${_BRAIN_LAST_STDERR:-}" ]]; then
       _brain_shoelace_load
       local sl_recall
       sl_recall=$(_brain_shoelace_recall "$_BRAIN_LAST_STDERR" 2>/dev/null)
